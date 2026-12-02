@@ -1,3 +1,11 @@
+# Moonlight Duo (unofficial fork)
+
+Experimental iPhone Duo support with automatic/manual Laptop Mode, an embedded keyboard and trackpad, and Apollo resolution profiles. Requires Xcode 27.1+ to build. Start with [the build and testing guide](DUO_BUILD.md).
+
+This development branch has portable geometry tests, but is not yet verified with Xcode or on a physical Duo. The official Moonlight project and its original documentation follow below.
+
+---
+
 # Moonlight iOS/tvOS
 
 [![CI](https://github.com/moonlight-stream/moonlight-ios/actions/workflows/ci.yml/badge.svg)](https://github.com/moonlight-stream/moonlight-ios/actions/workflows/ci.yml)

@@ -184,6 +184,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 }
 
+- (void)updateStreamAspectRatio:(float)aspectRatio {
+    if (aspectRatio > 0) streamAspectRatio = aspectRatio;
+}
+
 - (CGPoint) adjustCoordinatesForVideoArea:(CGPoint)point {
     // These are now relative to the StreamView, however we need to scale them
     // further to make them relative to the actual video portion.

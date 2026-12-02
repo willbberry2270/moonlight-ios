@@ -12,6 +12,10 @@
 #import "StreamManager.h"
 #import "ControllerSupport.h"
 #import "DataManager.h"
+#if !TARGET_OS_TV
+#import "DuoControlsView.h"
+#import "DuoLayoutGeometry.h"
+#endif
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -30,6 +34,15 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+#if !TARGET_OS_TV
+@interface StreamFrameViewController ()
+- (DuoLayout)currentDuoLayout;
+- (void)applyDuoResolutionProfile;
+- (void)updateDuoInputEnabled;
+- (void)showDuoMenu;
+@end
+#endif
+
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
     StreamManager *_streamMan;
@@ -44,12 +57,21 @@
     UILabel *_tipLabel;
     UIActivityIndicatorView *_spinner;
     StreamView *_streamView;
+    CGSize _lastLayoutSize;
     UIScrollView *_scrollView;
     BOOL _userIsInteracting;
     CGSize _keyboardSize;
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
+    DuoFoldObserver *_foldObserver;
+    DuoControlsView *_duoControls;
+    UIButton *_duoModeButton;
+    NSInteger _duoMode;
+    BOOL _duoLaptopActive;
+    BOOL _duoConnected;
+    BOOL _duoSuspended;
+    BOOL _duoEnding;
 #endif
 }
 
@@ -60,6 +82,18 @@
 #if !TARGET_OS_TV
     [[self revealViewController] setPrimaryViewController:self];
 #endif
+    if (_streamMan == nil) {
+#if !TARGET_OS_TV
+        // Wait for the presented view to have its real window dimensions.
+        [self applyDuoResolutionProfile];
+        [_streamView updateStreamAspectRatio:(float)self.streamConfig.width / self.streamConfig.height];
+#endif
+        _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                              renderView:_streamView
+                                     connectionCallbacks:self];
+        NSOperationQueue *opQueue = [[NSOperationQueue alloc] init];
+        [opQueue addOperation:_streamMan];
+    }
 }
 
 #if TARGET_OS_TV
@@ -106,8 +140,14 @@
     
     _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
     _inactivityTimer = nil;
-    
-    _streamView = [[StreamView alloc] initWithFrame:self.view.frame];
+
+#if !TARGET_OS_TV
+    _duoMode = [NSUserDefaults.standardUserDefaults integerForKey:@"DuoLayoutMode"];
+    _foldObserver = [[DuoFoldObserver alloc] initWithView:self.view];
+#endif
+
+    _streamView = [[StreamView alloc] initWithFrame:self.view.bounds];
+    _streamView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
     
 #if TARGET_OS_TV
@@ -151,12 +191,6 @@
     _tipLabel.textAlignment = NSTextAlignmentCenter;
     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
     
-    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
-                                            renderView:_streamView
-                                   connectionCallbacks:self];
-    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-    [opQueue addOperation:_streamMan];
-    
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
                                                  name:UIApplicationWillResignActiveNotification
@@ -188,7 +222,8 @@
     
     // Only enable scroll and zoom in absolute touch mode
     if (_settings.absoluteTouchMode) {
-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+        _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 #if !TARGET_OS_TV
         [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
 #endif
@@ -209,15 +244,147 @@
     [self.view addSubview:_stageLabel];
     [self.view addSubview:_spinner];
     [self.view addSubview:_tipLabel];
+#if !TARGET_OS_TV
+    _streamView.clipsToBounds = YES;
+    _duoControls = [[DuoControlsView alloc] initWithFrame:CGRectZero];
+    _duoControls.hidden = YES;
+    _duoControls.inputEnabled = NO;
+    [self.view addSubview:_duoControls];
+    _duoModeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_duoModeButton setTitle:@"Display" forState:UIControlStateNormal];
+    [_duoModeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _duoModeButton.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.85];
+    _duoModeButton.layer.cornerRadius = 10;
+    _duoModeButton.accessibilityLabel = @"Display and Laptop Mode options";
+    [_duoModeButton addTarget:self action:@selector(showDuoMenu) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_duoModeButton];
+#endif
 }
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return _streamView;
 }
 
+// The window can change size during a stream, for example when folding or
+// unfolding iPhone Duo. Keep the stream view and video layer filling it.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+
+    CGSize size = self.view.bounds.size;
+    CGRect videoFrame = self.view.bounds;
+#if !TARGET_OS_TV
+    DuoLayout layout = [self currentDuoLayout];
+    videoFrame = CGRectMake(layout.video.x, layout.video.y, layout.video.width, layout.video.height);
+    if (_duoLaptopActive != (BOOL)layout.laptop) {
+        _duoLaptopActive = layout.laptop;
+        [_duoControls releaseAllInputs];
+        [_streamView endEditing:YES];
+    }
+    _duoControls.hidden = !layout.laptop;
+    [self updateDuoInputEnabled];
+    _duoControls.frame = CGRectMake(layout.controls.x, layout.controls.y, layout.controls.width, layout.controls.height);
+    UIEdgeInsets insets = self.view.safeAreaInsets;
+    _duoModeButton.frame = CGRectMake(MAX(insets.left, CGRectGetMaxX(self.view.bounds) - insets.right - 100),
+                                    MAX(insets.top, 4), 92, 36);
+    [_duoModeButton setTitle:layout.laptop ? @"Laptop ▾" : @"Display ▾" forState:UIControlStateNormal];
+#endif
+    UIView *container = _scrollView ?: _streamView;
+    BOOL geometryChanged = !CGRectEqualToRect(container.frame, videoFrame) || !CGSizeEqualToSize(size, _lastLayoutSize);
+    _lastLayoutSize = size;
+
+    if (geometryChanged) {
+        if (_scrollView != nil) {
+            [_scrollView setZoomScale:1.0f animated:NO];
+            _scrollView.frame = videoFrame;
+            _scrollView.contentOffset = CGPointZero;
+            _streamView.frame = _scrollView.bounds;
+            _scrollView.contentSize = _scrollView.bounds.size;
+        } else {
+            _streamView.frame = videoFrame;
+        }
+    }
+
+    _stageLabel.center = CGPointMake(CGRectGetMidX(videoFrame), CGRectGetMidY(videoFrame));
+    _spinner.center = CGPointMake(CGRectGetMidX(videoFrame), CGRectGetMidY(videoFrame) - 48);
+    _tipLabel.center = CGPointMake(CGRectGetMidX(videoFrame), CGRectGetMaxY(videoFrame) - 40);
+
+    [_streamMan updateRendererLayout];
+}
+
+#if !TARGET_OS_TV
+- (void)updateDuoInputEnabled {
+    BOOL enabled = _duoConnected && _duoLaptopActive && !_duoSuspended && !_duoEnding;
+    if (_duoControls.inputEnabled != enabled) _duoControls.inputEnabled = enabled;
+}
+
+- (DuoLayout)currentDuoLayout {
+    CGRect hinge = [DuoFoldObserver horizontalDivisionInView:self.view];
+    UIEdgeInsets i = self.view.safeAreaInsets;
+    return DuoComputeLayout(self.view.bounds.size.width, self.view.bounds.size.height,
+                            i.left, i.top, i.right, i.bottom,
+                            CGRectIsNull(hinge) ? -1 : CGRectGetMinY(hinge),
+                            CGRectIsNull(hinge) ? -1 : CGRectGetMaxY(hinge), (int)_duoMode);
+}
+
+- (void)applyDuoResolutionProfile {
+    // Resolution is negotiated when a session starts. A layout change alone
+    // must not interrupt the user's game or silently terminate the session.
+    NSInteger profile = [NSUserDefaults.standardUserDefaults integerForKey:@"DuoResolutionProfile"];
+    if (profile == 0) return;
+    CGSize viewport = self.view.bounds.size;
+    if (profile == 2) {
+        CGRect hinge = [DuoFoldObserver horizontalDivisionInView:self.view];
+        UIEdgeInsets i = self.view.safeAreaInsets;
+        DuoLayout layout = DuoComputeLayout(viewport.width, viewport.height, i.left, i.top, i.right, i.bottom,
+                                           CGRectIsNull(hinge) ? -1 : CGRectGetMinY(hinge),
+                                           CGRectIsNull(hinge) ? -1 : CGRectGetMaxY(hinge), 1);
+        if (!layout.laptop) return;
+        viewport = CGSizeMake(layout.video.width, layout.video.height);
+    }
+    DuoResolution r = DuoResolutionForViewport(viewport.width, viewport.height, self.view.traitCollection.displayScale);
+    if (r.width && r.height) {
+        self.streamConfig.width = r.width;
+        self.streamConfig.height = r.height;
+    }
+}
+
+- (void)showDuoMenu {
+    [_duoControls releaseAllInputs];
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Duo Display"
+        message:@"Laptop Mode uses the upper region for video and the lower region for controls. Resolution changes apply when you disconnect and reconnect; your PC app can stay running."
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *modes = @[@"Automatic Laptop Mode", @"Laptop Mode (manual)", @"Fullscreen"];
+    for (NSInteger index = 0; index < modes.count; index++) {
+        NSString *title = [NSString stringWithFormat:@"%@%@", _duoMode == index ? @"✓ " : @"", modes[index]];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            self->_duoMode = index;
+            [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"DuoLayoutMode"];
+            [self.view setNeedsLayout];
+        }]];
+    }
+    NSArray *profiles = @[@"Next stream: saved resolution", @"Next stream: match full display", @"Next stream: match laptop display"];
+    NSInteger selected = [NSUserDefaults.standardUserDefaults integerForKey:@"DuoResolutionProfile"];
+    for (NSInteger index = 0; index < profiles.count; index++) {
+        NSString *title = [NSString stringWithFormat:@"%@%@", selected == index ? @"✓ " : @"", profiles[index]];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"DuoResolutionProfile"];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.sourceView = _duoModeButton;
+    menu.popoverPresentationController.sourceRect = _duoModeButton.bounds;
+    [self presentViewController:menu animated:YES completion:nil];
+}
+#endif
+
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
+#if !TARGET_OS_TV
+        _duoConnected = NO;
+        _duoEnding = YES;
+        _duoControls.inputEnabled = NO;
+#endif
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
@@ -317,6 +484,10 @@
 
 // This will fire if the user opens control center or gets a low battery message
 - (void)applicationWillResignActive:(NSNotification *)notification {
+#if !TARGET_OS_TV
+    _duoSuspended = YES;
+    _duoControls.inputEnabled = NO;
+#endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
     }
@@ -341,6 +512,10 @@
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
+#if !TARGET_OS_TV
+    _duoSuspended = NO;
+    [self updateDuoInputEnabled];
+#endif
     // Stop the background timer, since we're foregrounded again
     if (_inactivityTimer != nil) {
         Log(LOG_I, @"Stopping inactivity timer after becoming active again");
@@ -370,6 +545,10 @@
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        self->_duoConnected = YES;
+        [self updateDuoInputEnabled];
+#endif
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;
@@ -396,6 +575,10 @@
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        self->_duoConnected = NO;
+        self->_duoControls.inputEnabled = NO;
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -683,6 +866,7 @@
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
+    if (_duoLaptopActive) return NO;
     if ([_controllerSupport getConnectedGamepadCount] > 0 &&
         [_streamView getCurrentOscState] == OnScreenControlsLevelOff &&
         _userIsInteracting == NO) {
