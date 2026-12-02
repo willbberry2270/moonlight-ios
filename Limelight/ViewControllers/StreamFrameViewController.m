@@ -34,6 +34,15 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+#if !TARGET_OS_TV
+@interface StreamFrameViewController ()
+- (DuoLayout)currentDuoLayout;
+- (void)applyDuoResolutionProfile;
+- (void)updateDuoInputEnabled;
+- (void)showDuoMenu;
+@end
+#endif
+
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
     StreamManager *_streamMan;
